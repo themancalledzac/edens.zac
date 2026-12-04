@@ -170,7 +170,20 @@ These need the EC2 box, a phone, the AWS console or the local machine. Ids are t
   If the redeploy refuses to boot with the `ProdWebAuthnGuard` message, the `.env` edit did not take.
 
 - **O2** — After O1, phone test on the apex: password sign-in, "Face / Touch ID" on `/admin`, sign out, passkey sign-in on `/login`. Repeat on Android. If `passkeyCount` from `/api/proxy/api/auth/me` is above 0 before any enrollment, delete the stale credential with `DELETE /api/admin/users/{id}/passkeys/{credentialId}`.
-- **O5** — Check that Amplify appends the client IP to `x-forwarded-for`: `curl -H 'X-Forwarded-For: 1.2.3.4'` against an endpoint that logs the resolved IP.
+- **O5** — After the BFF real-IP fix deploys, confirm on production that the last `x-forwarded-for` hop is your own address. The BFF now sends only that hop as `X-Real-IP` and ignores `x-vercel-forwarded-for`, but Amplify's header layout was never measured. Send two failed logins, one plain and one with forged headers:
+
+  ```bash
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST https://zacedens.com/api/proxy/api/auth/login \
+    -H 'Content-Type: application/json' -H 'Origin: https://zacedens.com' \
+    -d '{"email":"ip-probe-plain@example.invalid","password":"probe-not-a-password"}'
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST https://zacedens.com/api/proxy/api/auth/login \
+    -H 'Content-Type: application/json' -H 'Origin: https://zacedens.com' \
+    -H 'X-Forwarded-For: 1.2.3.4' -H 'X-Vercel-Forwarded-For: 5.6.7.8' -H 'X-Real-IP: 9.9.9.9' \
+    -d '{"email":"ip-probe-forged@example.invalid","password":"probe-not-a-password"}'
+  ```
+
+  Both should return `401`. Then find the two `Failed auth login for email=ip-probe-… ip=…` lines in the backend log. Both `ip=` values should equal `curl -s https://checkip.amazonaws.com`. A forged value (`1.2.3.4`, `5.6.7.8`, `9.9.9.9`) means the bypass is still open. An AWS address that is not yours, listed under `CLOUDFRONT_ORIGIN_FACING` in `https://ip-ranges.amazonaws.com/ip-ranges.json`, means a second proxy appends after CloudFront, and the BFF must read the second-to-last hop instead.
+
 - **O6** — Point the local backend at a local Postgres before anyone runs `tests/e2e/passkey.spec.ts`. Port 5432 on this Mac is the tunnel to the production database.
 - **O9** — Local-only cleanup: `docs/superpowers/`, `docs/_archive/`, `.superpowers/`, `.claude/agent-memory/code-reviewer/`, and `todo/` after moving its one file to a backend issue.
 - **O10** — Redeploy the backend with `deploy.sh`; merging edens.zac.backend#334 did not deploy it. Then browser-check its parent covers.

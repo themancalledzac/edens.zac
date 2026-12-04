@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 
@@ -59,13 +61,21 @@ function isAnonymousPrivilegedRequest(req: NextRequest, normalized: string): boo
 }
 
 /**
- * Strips hop-by-hop and platform-specific headers, re-injects a sanitized real-IP,
- * and adds the internal API secret before forwarding to the backend.
+ * The client IP the backend rate-limits on: the last hop of `x-forwarded-for`, which Amplify's
+ * CloudFront distribution appends, or null when that hop is not a valid IPv4 or IPv6 address.
  *
- * The real IP is the first hop of `x-vercel-forwarded-for`, else the last hop of
- * `x-forwarded-for`, which the trusted edge (CloudFront/Amplify) appends. `x-real-ip` is never
- * trusted because clients control it. TODO(CloudFlare Phase 2): drop the injection and use
- * `CF-Connecting-IP`.
+ * Every earlier hop, and every other IP header, is client-controlled. The backend keys its login,
+ * gallery-password and public-API limits on the result, so no client header may choose it.
+ * TODO(CloudFlare Phase 2): use `CF-Connecting-IP` instead.
+ */
+function clientIp(req: NextRequest): string | null {
+  const lastHop = req.headers.get('x-forwarded-for')?.split(',').pop()?.trim() ?? '';
+  return isIP(lastHop) === 0 ? null : lastHop;
+}
+
+/**
+ * Strips hop-by-hop and platform-specific headers, re-injects the real IP from
+ * {@link clientIp}, and adds the internal API secret before forwarding to the backend.
  */
 function forwardHeaders(req: NextRequest): Headers {
   const headers = new Headers();
@@ -85,6 +95,7 @@ function forwardHeaders(req: NextRequest): Headers {
         'x-forwarded-for',
         'x-forwarded-proto',
         'x-forwarded-host',
+        'x-vercel-forwarded-for',
         'x-vercel-ip-city',
         'x-vercel-ip-country',
         'x-vercel-ip-region',
@@ -95,13 +106,8 @@ function forwardHeaders(req: NextRequest): Headers {
     headers.set(key, value);
   }
   if (!headers.has('accept')) headers.set('accept', 'application/json, */*;q=0.1');
-  const realIpRaw =
-    req.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() ??
-    req.headers.get('x-forwarded-for')?.split(',').pop()?.trim() ??
-    '';
-  if (realIpRaw && /^[\d.:A-Fa-f]+$/.test(realIpRaw)) {
-    headers.set('X-Real-IP', realIpRaw);
-  }
+  const realIp = clientIp(req);
+  if (realIp) headers.set('X-Real-IP', realIp);
   headers.set('X-Internal-Secret', process.env.INTERNAL_API_SECRET ?? '');
   return headers;
 }

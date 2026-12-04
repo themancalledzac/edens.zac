@@ -461,23 +461,61 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
     expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
   });
 
-  it('prefers x-vercel-forwarded-for first hop when present', async () => {
+  it('ignores a forged x-vercel-forwarded-for when picking X-Real-IP', async () => {
     const init = await forwardWith({
       'x-vercel-forwarded-for': '198.51.100.7, 10.0.0.1',
       'x-forwarded-for': '10.0.0.1, 203.0.113.9',
     });
-    expect((init.headers as Headers).get('x-real-ip')).toBe('198.51.100.7');
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
   });
 
-  it('does not forward a non-IP-shaped last hop', async () => {
-    const init = await forwardWith({ 'x-forwarded-for': 'not-an-ip' });
+  it('gives no X-Real-IP from x-vercel-forwarded-for alone', async () => {
+    const init = await forwardWith({ 'x-vercel-forwarded-for': '198.51.100.7' });
     expect((init.headers as Headers).get('x-real-ip')).toBeNull();
   });
 
-  it.each(['forwarded', 'true-client-ip'])('strips inbound %s', async header => {
-    const init = await forwardWith({ [header]: 'for=6.6.6.6' });
-    expect((init.headers as Headers).get(header)).toBeNull();
+  it('ignores forged leading x-forwarded-for values', async () => {
+    const init = await forwardWith({ 'x-forwarded-for': '6.6.6.6, 7.7.7.7, 203.0.113.9' });
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
   });
+
+  it('replaces a client-sent x-real-ip with the last x-forwarded-for hop', async () => {
+    const init = await forwardWith({
+      'x-real-ip': '6.6.6.6',
+      'x-forwarded-for': '203.0.113.9',
+    });
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
+  });
+
+  it.each(['2001:db8::1', '2001:0db8:85a3:0000:0000:8a2e:0370:7334', '::ffff:203.0.113.9'])(
+    'forwards an IPv6 last hop %s',
+    async ip => {
+      const init = await forwardWith({ 'x-forwarded-for': `6.6.6.6, ${ip}` });
+      expect((init.headers as Headers).get('x-real-ip')).toBe(ip);
+    }
+  );
+
+  it.each([
+    'not-an-ip',
+    '999.999.999.999',
+    '1.2.3.4.5',
+    'deadbeef',
+    ':::',
+    '[2001:db8::1]',
+    '203.0.113.9:443',
+    '',
+  ])('gives no X-Real-IP for a malformed last hop %p', async lastHop => {
+    const init = await forwardWith({ 'x-forwarded-for': `203.0.113.9, ${lastHop}` });
+    expect((init.headers as Headers).get('x-real-ip')).toBeNull();
+  });
+
+  it.each(['forwarded', 'true-client-ip', 'x-vercel-forwarded-for'])(
+    'strips inbound %s',
+    async header => {
+      const init = await forwardWith({ [header]: 'for=6.6.6.6' });
+      expect((init.headers as Headers).get(header)).toBeNull();
+    }
+  );
 
   it('does not let a spoofed true-client-ip become X-Real-IP', async () => {
     const init = await forwardWith({ 'true-client-ip': '6.6.6.6' });
