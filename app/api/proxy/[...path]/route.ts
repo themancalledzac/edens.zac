@@ -60,10 +60,33 @@ function isAnonymousPrivilegedRequest(req: NextRequest, normalized: string): boo
   );
 }
 
-/** `TRUSTED_PROXY_HOPS` as a positive integer, else 1. */
+const NO_HOP_WARNING_INTERVAL_MS = 60_000;
+let invalidHopsWarned = false;
+let lastNoHopWarningAt = Number.NEGATIVE_INFINITY;
+
+/**
+ * `TRUSTED_PROXY_HOPS` when it is a plain positive integer such as `2`, else 1. A set but invalid
+ * value logs one warning per process, so a typo that undoes a two-hop setting is visible.
+ */
 function trustedProxyHops(): number {
-  const n = Number(process.env.TRUSTED_PROXY_HOPS);
-  return Number.isInteger(n) && n >= 1 ? n : 1;
+  const value = process.env.TRUSTED_PROXY_HOPS;
+  if (value && /^[1-9]\d*$/.test(value)) return Number(value);
+  if (value && !invalidHopsWarned) {
+    invalidHopsWarned = true;
+    logger.warn('proxy', 'TRUSTED_PROXY_HOPS is not a positive integer; using 1', { value });
+  }
+  return 1;
+}
+
+/** Logs a request whose `x-forwarded-for` gave no usable hop, at most once a minute per process. */
+function warnNoUsableHop(forwardedFor: string): void {
+  const now = Date.now();
+  if (now - lastNoHopWarningAt < NO_HOP_WARNING_INTERVAL_MS) return;
+  lastNoHopWarningAt = now;
+  logger.warn('proxy', 'No usable x-forwarded-for hop; backend will rate-limit on its peer', {
+    hops: forwardedFor.split(',').length,
+    trustedProxyHops: trustedProxyHops(),
+  });
 }
 
 /**
@@ -131,10 +154,7 @@ function forwardHeaders(req: NextRequest): Headers {
   if (realIp) {
     headers.set('X-Real-IP', realIp);
   } else if (forwardedFor !== null) {
-    logger.warn('proxy', 'No usable x-forwarded-for hop; backend will rate-limit on its peer', {
-      hops: forwardedFor.split(',').length,
-      trustedProxyHops: trustedProxyHops(),
-    });
+    warnNoUsableHop(forwardedFor);
   }
   headers.set('X-Internal-Secret', process.env.INTERNAL_API_SECRET ?? '');
   return headers;

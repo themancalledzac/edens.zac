@@ -438,7 +438,7 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
     jest.restoreAllMocks();
   });
 
-  async function forwardWith(headers: HeadersInit): Promise<RequestInit> {
+  async function forwardWith(headers: HeadersInit, handler = GET): Promise<RequestInit> {
     const fetchSpy = jest
       .spyOn(global, 'fetch')
       .mockResolvedValue(new Response('{"ok":true}', { status: 200 }));
@@ -446,11 +446,26 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
       method: 'GET',
       headers,
     });
-    await GET(req, {
+    await handler(req, {
       params: Promise.resolve({ path: ['api', 'read', 'collections'] }),
     } as never);
-    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const [, init] = fetchSpy.mock.calls.at(-1) as [string, RequestInit];
     return init;
+  }
+
+  function freshProxy(): { get: typeof GET; warn: jest.SpyInstance } {
+    let get: typeof GET = GET;
+    let warn = jest.mocked(logger.warn) as unknown as jest.SpyInstance;
+    jest.isolateModules(() => {
+      const isolated = jest.requireActual<{ logger: typeof logger }>('@/app/utils/logger');
+      warn = jest.spyOn(isolated.logger, 'warn').mockImplementation(() => {});
+      get = jest.requireActual<{ GET: typeof GET }>('@/app/api/proxy/[...path]/route').GET;
+    });
+    return { get, warn };
+  }
+
+  function warningsAbout(warn: jest.SpyInstance, text: string): unknown[][] {
+    return warn.mock.calls.filter(([, message]) => String(message).includes(text));
   }
 
   it('does NOT forward a spoofed inbound x-real-ip as X-Real-IP', async () => {
@@ -518,13 +533,16 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
     expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
   });
 
-  it('logs a warning when x-forwarded-for has no usable hop', async () => {
-    const warn = jest.mocked(logger.warn);
-    await forwardWith({ 'x-forwarded-for': '203.0.113.9, deadbeef' });
-    expect(warn).toHaveBeenCalledWith('proxy', expect.stringContaining('x-forwarded-for'), {
-      hops: 2,
-      trustedProxyHops: 1,
-    });
+  it('logs a no-usable-hop warning at most once a minute', async () => {
+    const { get, warn } = freshProxy();
+    const now = jest.spyOn(Date, 'now');
+    for (const t of [1_000_000, 1_030_000, 1_061_000]) {
+      now.mockReturnValue(t);
+      await forwardWith({ 'x-forwarded-for': '203.0.113.9, deadbeef' }, get);
+    }
+    const calls = warningsAbout(warn, 'x-forwarded-for');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual(['proxy', expect.any(String), { hops: 2, trustedProxyHops: 1 }]);
   });
 
   it('does not warn when there is no x-forwarded-for at all', async () => {
@@ -559,11 +577,30 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
       expect((init.headers as Headers).get('x-real-ip')).toBeNull();
     });
 
-    it.each(['0', '-1', '1.5', 'two', ''])('falls back to 1 for invalid value %p', async value => {
-      process.env.TRUSTED_PROXY_HOPS = value;
-      const init = await forwardWith({ 'x-forwarded-for': productionShape });
-      expect((init.headers as Headers).get('x-real-ip')).toBe('64.252.71.210');
-    });
+    it.each(['0', '-1', '1.5', 'two', '0x2', ' 2', '2e0', '02'])(
+      'falls back to 1 and warns once for invalid value %p',
+      async value => {
+        process.env.TRUSTED_PROXY_HOPS = value;
+        const { get, warn } = freshProxy();
+        const first = await forwardWith({ 'x-forwarded-for': productionShape }, get);
+        await forwardWith({ 'x-forwarded-for': productionShape }, get);
+        expect((first.headers as Headers).get('x-real-ip')).toBe('64.252.71.210');
+        expect(warningsAbout(warn, 'TRUSTED_PROXY_HOPS')).toEqual([
+          ['proxy', expect.any(String), { value }],
+        ]);
+      }
+    );
+
+    it.each([undefined, '', '2'])(
+      'does not warn for unset, empty or valid value %p',
+      async value => {
+        if (value === undefined) delete process.env.TRUSTED_PROXY_HOPS;
+        else process.env.TRUSTED_PROXY_HOPS = value;
+        const { get, warn } = freshProxy();
+        await forwardWith({ 'x-forwarded-for': productionShape }, get);
+        expect(warningsAbout(warn, 'TRUSTED_PROXY_HOPS')).toEqual([]);
+      }
+    );
   });
 
   it.each([
