@@ -60,17 +60,37 @@ function isAnonymousPrivilegedRequest(req: NextRequest, normalized: string): boo
   );
 }
 
+/** `TRUSTED_PROXY_HOPS` as a positive integer, else 1. */
+function trustedProxyHops(): number {
+  const n = Number(process.env.TRUSTED_PROXY_HOPS);
+  return Number.isInteger(n) && n >= 1 ? n : 1;
+}
+
 /**
- * The client IP the backend rate-limits on: the last hop of `x-forwarded-for`, which Amplify's
- * CloudFront distribution appends, or null when that hop is not a valid IPv4 or IPv6 address.
- *
- * Every earlier hop, and every other IP header, is client-controlled. The backend keys its login,
- * gallery-password and public-API limits on the result, so no client header may choose it.
- * TODO(CloudFlare Phase 2): use `CF-Connecting-IP` instead.
+ * One spelling per address, so one client gets one rate-limit key: IPv6 lower-cased and
+ * compressed, IPv4-mapped IPv6 unmapped to IPv4, and zone ids rejected.
+ */
+function canonicalIp(value: string): string | null {
+  const version = isIP(value);
+  if (version === 4) return value;
+  if (version !== 6 || value.includes('%')) return null;
+  const ipv6 = new URL(`http://[${value}]`).hostname.slice(1, -1);
+  if (!/^:{2}f{4}(?::[\da-f]{1,4}){2}$/.test(ipv6)) return ipv6;
+  const [high = 0, low = 0] = ipv6
+    .slice('::ffff:'.length)
+    .split(':')
+    .map(group => Number.parseInt(group, 16));
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+}
+
+/**
+ * The `x-forwarded-for` hop `TRUSTED_PROXY_HOPS` places from the end, since every hop left of the
+ * platform's is client-written. Amplify's hop count is unmeasured; set the variable after backlog O5.
  */
 function clientIp(req: NextRequest): string | null {
-  const lastHop = req.headers.get('x-forwarded-for')?.split(',').pop()?.trim() ?? '';
-  return isIP(lastHop) === 0 ? null : lastHop;
+  const hops = req.headers.get('x-forwarded-for')?.split(',') ?? [];
+  const hop = hops.at(-trustedProxyHops())?.trim();
+  return hop ? canonicalIp(hop) : null;
 }
 
 /**
@@ -107,7 +127,15 @@ function forwardHeaders(req: NextRequest): Headers {
   }
   if (!headers.has('accept')) headers.set('accept', 'application/json, */*;q=0.1');
   const realIp = clientIp(req);
-  if (realIp) headers.set('X-Real-IP', realIp);
+  const forwardedFor = req.headers.get('x-forwarded-for');
+  if (realIp) {
+    headers.set('X-Real-IP', realIp);
+  } else if (forwardedFor !== null) {
+    logger.warn('proxy', 'No usable x-forwarded-for hop; backend will rate-limit on its peer', {
+      hops: forwardedFor.split(',').length,
+      trustedProxyHops: trustedProxyHops(),
+    });
+  }
   headers.set('X-Internal-Secret', process.env.INTERNAL_API_SECRET ?? '');
   return headers;
 }

@@ -117,6 +117,7 @@ None acted on as of backend `origin/main` `f569f40a` (2026-09-19). The frontend 
 - **BA3** — `passwordLoginAvailable` on `GET /api/admin/users/{id}/passkeys`. The GET returns a bare `List<PasskeyRow>` (`id`, `label`, `transports`, `createdAt`, `lastUsedAt`); `passwordLoginAvailable` exists only on the DELETE response (`PasskeyDeregisterResult(int remainingPasskeys, boolean passwordLoginAvailable)`), computed inside the delete handler. The admin UI must warn before deleting a last passkey on an account with no password. Ask: carry the boolean on the GET, as a small wrapper around the list or as one field beside it; no hash, no count. Note for the UI: deleting a passkey calls `sessionService.revokeAllForUser(id)`, so it ends every live session of that user; flag it if that is wrong. Unblocks AU2.
 - **BA4** — Child summary on the COLLECTION content block (`ContentModels.Collection`, 21 components, none describing children). Ask: `hasChildren: boolean`, which alone picks the render mode, and ideally `children: [{ id, name, slug, coverImageUrl }]` capped at some N, using `name` not `title` so it matches the frontend's `CollectionListModel`. This is serialization: `hasChildren` is already computed server-side for the admin manage DTO. Decide whether `children` honours the same two visibility gates RC1 applied to `parents` (`c.visibility = 'LISTED'` and `cc.visible = true`); a hidden child in a public card-row would repeat the disclosure RC1 closed. Do not reuse `DisplayMode` as the render hint; it is a per-collection sort key. Unblocks RC3.
 - **BA5** — Tag slugs on collection reads. Collection reads send each tag without its slug, so the collection header cannot link a tag to `/tag/[slug]`. Ask: add `slug` to each tag on the collection read response. Unblocks RV7.
+- **BA6** — IP rate-limit keys that a rotated address cannot reset. `AuthLoginLimiter` keys on `ip|email` and `ClientGalleryAccessLimiter` on `ip|slug`, using the raw `X-Real-IP` string. An IPv6 client holds a whole /64, so it gets a fresh bucket per address, and gallery passwords can be 4 characters. Ask: in `ClientIp`, key IPv6 on its /64 prefix; add a login limit keyed on email alone and a gallery-access limit keyed on slug alone. The BFF already sends one canonical spelling per address (PR #489). Size: M.
 
 ## Leftovers from the earlier chapter docs
 
@@ -170,19 +171,32 @@ These need the EC2 box, a phone, the AWS console or the local machine. Ids are t
   If the redeploy refuses to boot with the `ProdWebAuthnGuard` message, the `.env` edit did not take.
 
 - **O2** — After O1, phone test on the apex: password sign-in, "Face / Touch ID" on `/admin`, sign out, passkey sign-in on `/login`. Repeat on Android. If `passkeyCount` from `/api/proxy/api/auth/me` is above 0 before any enrollment, delete the stale credential with `DELETE /api/admin/users/{id}/passkeys/{credentialId}`.
-- **O5** — After the BFF real-IP fix deploys, confirm on production that the last `x-forwarded-for` hop is your own address. The BFF now sends only that hop as `X-Real-IP` and ignores `x-vercel-forwarded-for`, but Amplify's header layout was never measured. Send two failed logins, one plain and one with forged headers:
+- **O5** — Measure how many `x-forwarded-for` hops Amplify appends, and set `TRUSTED_PROXY_HOPS` to match. The BFF sends the hop that many places from the end as `X-Real-IP`. It defaults to 1, the last hop. One public Amplify log (aws-amplify/amplify-hosting#3466) shows two hops, `client, <CloudFront origin-facing address>`. If that holds here, every visitor behind one CloudFront address shares a login, gallery and public-API bucket. `TRUSTED_PROXY_HOPS` is read at request time, so it must reach the SSR runtime the same way `INTERNAL_API_SECRET` does. Changing it needs a redeploy.
+
+  Send two failed logins, one plain and one with forged headers. `-4` keeps both on IPv4 so they match `checkip.amazonaws.com`, which answers only over IPv4. The probe addresses are on the reserved `.invalid` domain, so no real account is touched. The login limiter allows 5 failures per address and email in 15 minutes. These are 2, each on its own email.
 
   ```bash
-  curl -s -o /dev/null -w '%{http_code}\n' -X POST https://zacedens.com/api/proxy/api/auth/login \
+  curl -4 -s https://checkip.amazonaws.com
+  curl -4 -s -o /dev/null -w '%{http_code}\n' -X POST https://zacedens.com/api/proxy/api/auth/login \
     -H 'Content-Type: application/json' -H 'Origin: https://zacedens.com' \
     -d '{"email":"ip-probe-plain@example.invalid","password":"probe-not-a-password"}'
-  curl -s -o /dev/null -w '%{http_code}\n' -X POST https://zacedens.com/api/proxy/api/auth/login \
+  curl -4 -s -o /dev/null -w '%{http_code}\n' -X POST https://zacedens.com/api/proxy/api/auth/login \
     -H 'Content-Type: application/json' -H 'Origin: https://zacedens.com' \
     -H 'X-Forwarded-For: 1.2.3.4' -H 'X-Vercel-Forwarded-For: 5.6.7.8' -H 'X-Real-IP: 9.9.9.9' \
     -d '{"email":"ip-probe-forged@example.invalid","password":"probe-not-a-password"}'
   ```
 
-  Both should return `401`. Then find the two `Failed auth login for email=ip-probe-… ip=…` lines in the backend log. Both `ip=` values should equal `curl -s https://checkip.amazonaws.com`. A forged value (`1.2.3.4`, `5.6.7.8`, `9.9.9.9`) means the bypass is still open. An AWS address that is not yours, listed under `CLOUDFRONT_ORIGIN_FACING` in `https://ip-ranges.amazonaws.com/ip-ranges.json`, means a second proxy appends after CloudFront, and the BFF must read the second-to-last hop instead.
+  Both logins should return `401`. On the EC2 box, in the folder where `deploy.sh` runs compose, read the two log lines:
+
+  ```bash
+  docker compose logs backend --since 10m | grep ip-probe
+  ```
+
+  Each line reads `Failed auth login for email=ip-probe-… ip=…`. Compare its `ip=` with the first command's output:
+  - Both lines show your address: one hop. Leave `TRUSTED_PROXY_HOPS` unset (1).
+  - Both lines show the same AWS address that is not yours, listed under `CLOUDFRONT_ORIGIN_FACING` in `https://ip-ranges.amazonaws.com/ip-ranges.json`: at least two hops. Set `TRUSTED_PROXY_HOPS=2`, redeploy, and run the check again. Raise it by one each time until both lines show your address.
+  - The forged line shows `1.2.3.4`, `5.6.7.8` or `9.9.9.9`: the value is too high, or Amplify does not append. Lower it and stop to investigate.
+  - The Amplify compute log in CloudWatch has `No usable x-forwarded-for hop` for these requests: the value is higher than the number of hops. The backend then logs its own peer address for everyone. Lower the value.
 
 - **O6** — Point the local backend at a local Postgres before anyone runs `tests/e2e/passkey.spec.ts`. Port 5432 on this Mac is the tunnel to the production database.
 - **O9** — Local-only cleanup: `docs/superpowers/`, `docs/_archive/`, `.superpowers/`, `.claude/agent-memory/code-reviewer/`, and `todo/` after moving its one file to a backend issue.

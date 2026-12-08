@@ -75,12 +75,13 @@ NEXT_PUBLIC_ENV=local
 INTERNAL_API_SECRET=
 ```
 
-| Variable              | Purpose                                                                |
-| --------------------- | ---------------------------------------------------------------------- |
-| `API_URL`             | Backend base URL. Read only on the server.                             |
-| `INTERNAL_API_SECRET` | Sent to the backend as `X-Internal-Secret` on server-side requests.    |
-| `NEXT_PUBLIC_APP_URL` | The site's own origin.                                                 |
-| `NEXT_PUBLIC_ENV`     | `local` turns on the local admin bypass. Never set it in a deployment. |
+| Variable              | Purpose                                                                      |
+| --------------------- | ---------------------------------------------------------------------------- |
+| `API_URL`             | Backend base URL. Read only on the server.                                   |
+| `INTERNAL_API_SECRET` | Sent to the backend as `X-Internal-Secret` on server-side requests.          |
+| `NEXT_PUBLIC_APP_URL` | The site's own origin.                                                       |
+| `NEXT_PUBLIC_ENV`     | `local` turns on the local admin bypass. Never set it in a deployment.       |
+| `TRUSTED_PROXY_HOPS`  | How many `x-forwarded-for` hops the host appends. Default 1. See backlog O5. |
 
 ### Scripts
 
