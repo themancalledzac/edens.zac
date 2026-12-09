@@ -12,6 +12,7 @@
 import { NextRequest } from 'next/server';
 
 import { GET, POST } from '@/app/api/proxy/[...path]/route';
+import { logger } from '@/app/utils/logger';
 
 describe('BFF proxy /api/proxy/[...path] — Set-Cookie forwarding', () => {
   const ORIGINAL_ENV = process.env;
@@ -429,6 +430,7 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
       NEXT_PUBLIC_APP_URL: 'http://localhost:3000',
       NODE_ENV: 'development',
     };
+    jest.spyOn(logger, 'warn').mockImplementation(() => {});
   });
 
   afterEach(() => {
@@ -436,7 +438,7 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
     jest.restoreAllMocks();
   });
 
-  async function forwardWith(headers: Record<string, string>): Promise<RequestInit> {
+  async function forwardWith(headers: HeadersInit, handler = GET): Promise<RequestInit> {
     const fetchSpy = jest
       .spyOn(global, 'fetch')
       .mockResolvedValue(new Response('{"ok":true}', { status: 200 }));
@@ -444,11 +446,26 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
       method: 'GET',
       headers,
     });
-    await GET(req, {
+    await handler(req, {
       params: Promise.resolve({ path: ['api', 'read', 'collections'] }),
     } as never);
-    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const [, init] = fetchSpy.mock.calls.at(-1) as [string, RequestInit];
     return init;
+  }
+
+  function freshProxy(): { get: typeof GET; warn: jest.SpyInstance } {
+    let get: typeof GET = GET;
+    let warn = jest.mocked(logger.warn) as unknown as jest.SpyInstance;
+    jest.isolateModules(() => {
+      const isolated = jest.requireActual<{ logger: typeof logger }>('@/app/utils/logger');
+      warn = jest.spyOn(isolated.logger, 'warn').mockImplementation(() => {});
+      get = jest.requireActual<{ GET: typeof GET }>('@/app/api/proxy/[...path]/route').GET;
+    });
+    return { get, warn };
+  }
+
+  function warningsAbout(warn: jest.SpyInstance, text: string): unknown[][] {
+    return warn.mock.calls.filter(([, message]) => String(message).includes(text));
   }
 
   it('does NOT forward a spoofed inbound x-real-ip as X-Real-IP', async () => {
@@ -461,20 +478,153 @@ describe('BFF proxy /api/proxy/[...path] — real-IP header sanitization', () =>
     expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
   });
 
-  it('prefers x-vercel-forwarded-for first hop when present', async () => {
+  it('ignores a forged x-vercel-forwarded-for when picking X-Real-IP', async () => {
     const init = await forwardWith({
       'x-vercel-forwarded-for': '198.51.100.7, 10.0.0.1',
       'x-forwarded-for': '10.0.0.1, 203.0.113.9',
     });
-    expect((init.headers as Headers).get('x-real-ip')).toBe('198.51.100.7');
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
   });
 
-  it('does not forward a non-IP-shaped last hop', async () => {
-    const init = await forwardWith({ 'x-forwarded-for': 'not-an-ip' });
+  it('gives no X-Real-IP from x-vercel-forwarded-for alone', async () => {
+    const init = await forwardWith({ 'x-vercel-forwarded-for': '198.51.100.7' });
     expect((init.headers as Headers).get('x-real-ip')).toBeNull();
   });
 
-  it.each(['forwarded', 'true-client-ip'])('strips inbound %s', async header => {
+  it('ignores forged leading x-forwarded-for values', async () => {
+    const init = await forwardWith({ 'x-forwarded-for': '6.6.6.6, 7.7.7.7, 203.0.113.9' });
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
+  });
+
+  it('replaces a client-sent x-real-ip with the last x-forwarded-for hop', async () => {
+    const init = await forwardWith({
+      'x-real-ip': '6.6.6.6',
+      'x-forwarded-for': '203.0.113.9',
+    });
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
+  });
+
+  it.each([
+    ['2001:db8::1', '2001:db8::1'],
+    ['2001:0db8:85a3:0000:0000:8a2e:0370:7334', '2001:db8:85a3::8a2e:370:7334'],
+    ['2001:DB8::ABCD', '2001:db8::abcd'],
+    ['::ffff:203.0.113.9', '203.0.113.9'],
+    ['::FFFF:CB00:7109', '203.0.113.9'],
+  ])('forwards IPv6 last hop %s as %s', async (ip, expected) => {
+    const init = await forwardWith({ 'x-forwarded-for': `6.6.6.6, ${ip}` });
+    expect((init.headers as Headers).get('x-real-ip')).toBe(expected);
+  });
+
+  it('rejects an IPv6 last hop with a zone id', async () => {
+    const init = await forwardWith({ 'x-forwarded-for': '203.0.113.9, fe80::1%eth0' });
+    expect((init.headers as Headers).get('x-real-ip')).toBeNull();
+  });
+
+  it('takes the last hop across two x-forwarded-for header lines', async () => {
+    const headers = new Headers();
+    headers.append('x-forwarded-for', '6.6.6.6');
+    headers.append('x-forwarded-for', '203.0.113.9');
+    const init = await forwardWith(headers);
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
+  });
+
+  it('trims tab and space padding around hops', async () => {
+    const init = await forwardWith({ 'x-forwarded-for': '1.1.1.1,\t 203.0.113.9 \t' });
+    expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
+  });
+
+  it('logs a no-usable-hop warning at most once a minute', async () => {
+    const { get, warn } = freshProxy();
+    const now = jest.spyOn(Date, 'now');
+    for (const t of [1_000_000, 1_030_000, 1_061_000]) {
+      now.mockReturnValue(t);
+      await forwardWith({ 'x-forwarded-for': '203.0.113.9, deadbeef' }, get);
+    }
+    const calls = warningsAbout(warn, 'x-forwarded-for');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual(['proxy', expect.any(String), { hops: 2, trustedProxyHops: 1 }]);
+  });
+
+  it('does not warn when there is no x-forwarded-for at all', async () => {
+    const warn = jest.mocked(logger.warn);
+    await forwardWith({});
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  describe('TRUSTED_PROXY_HOPS', () => {
+    const productionShape = '203.0.113.9, 64.252.71.210';
+
+    it('defaults to 1: the last hop of the two-hop production shape', async () => {
+      const init = await forwardWith({ 'x-forwarded-for': productionShape });
+      expect((init.headers as Headers).get('x-real-ip')).toBe('64.252.71.210');
+    });
+
+    it('set to 2: the visitor in the two-hop production shape', async () => {
+      process.env.TRUSTED_PROXY_HOPS = '2';
+      const init = await forwardWith({ 'x-forwarded-for': productionShape });
+      expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
+    });
+
+    it('set to 2: ignores forged values left of the visitor', async () => {
+      process.env.TRUSTED_PROXY_HOPS = '2';
+      const init = await forwardWith({ 'x-forwarded-for': `6.6.6.6, 7.7.7.7, ${productionShape}` });
+      expect((init.headers as Headers).get('x-real-ip')).toBe('203.0.113.9');
+    });
+
+    it('set to 2: gives no X-Real-IP when the list has only one hop', async () => {
+      process.env.TRUSTED_PROXY_HOPS = '2';
+      const init = await forwardWith({ 'x-forwarded-for': '64.252.71.210' });
+      expect((init.headers as Headers).get('x-real-ip')).toBeNull();
+    });
+
+    it.each(['0', '-1', '1.5', 'two', '0x2', ' 2', '2e0', '02'])(
+      'falls back to 1 and warns once for invalid value %p',
+      async value => {
+        process.env.TRUSTED_PROXY_HOPS = value;
+        const { get, warn } = freshProxy();
+        const first = await forwardWith({ 'x-forwarded-for': productionShape }, get);
+        await forwardWith({ 'x-forwarded-for': productionShape }, get);
+        expect((first.headers as Headers).get('x-real-ip')).toBe('64.252.71.210');
+        expect(warningsAbout(warn, 'TRUSTED_PROXY_HOPS')).toEqual([
+          ['proxy', expect.any(String), { value }],
+        ]);
+      }
+    );
+
+    it.each([undefined, '', '2'])(
+      'does not warn for unset, empty or valid value %p',
+      async value => {
+        if (value === undefined) delete process.env.TRUSTED_PROXY_HOPS;
+        else process.env.TRUSTED_PROXY_HOPS = value;
+        const { get, warn } = freshProxy();
+        await forwardWith({ 'x-forwarded-for': productionShape }, get);
+        expect(warningsAbout(warn, 'TRUSTED_PROXY_HOPS')).toEqual([]);
+      }
+    );
+  });
+
+  it.each([
+    'not-an-ip',
+    '999.999.999.999',
+    '1.2.3.4.5',
+    'deadbeef',
+    ':::',
+    '[2001:db8::1]',
+    '203.0.113.9:443',
+    '',
+  ])('gives no X-Real-IP for a malformed last hop %p', async lastHop => {
+    const init = await forwardWith({ 'x-forwarded-for': `203.0.113.9, ${lastHop}` });
+    expect((init.headers as Headers).get('x-real-ip')).toBeNull();
+  });
+
+  it.each([
+    'forwarded',
+    'true-client-ip',
+    'x-vercel-forwarded-for',
+    'cf-connecting-ip',
+    'x-forwarded-host',
+    'x-forwarded-proto',
+  ])('strips inbound %s', async header => {
     const init = await forwardWith({ [header]: 'for=6.6.6.6' });
     expect((init.headers as Headers).get(header)).toBeNull();
   });

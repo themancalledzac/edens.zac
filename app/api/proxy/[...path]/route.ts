@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 
@@ -58,14 +60,65 @@ function isAnonymousPrivilegedRequest(req: NextRequest, normalized: string): boo
   );
 }
 
+const NO_HOP_WARNING_INTERVAL_MS = 60_000;
+let invalidHopsWarned = false;
+let lastNoHopWarningAt = Number.NEGATIVE_INFINITY;
+
 /**
- * Strips hop-by-hop and platform-specific headers, re-injects a sanitized real-IP,
- * and adds the internal API secret before forwarding to the backend.
- *
- * The real IP is the first hop of `x-vercel-forwarded-for`, else the last hop of
- * `x-forwarded-for`, which the trusted edge (CloudFront/Amplify) appends. `x-real-ip` is never
- * trusted because clients control it. TODO(CloudFlare Phase 2): drop the injection and use
- * `CF-Connecting-IP`.
+ * `TRUSTED_PROXY_HOPS` when it is a plain positive integer such as `2`, else 1. A set but invalid
+ * value logs one warning per process, so a typo that undoes a two-hop setting is visible.
+ */
+function trustedProxyHops(): number {
+  const value = process.env.TRUSTED_PROXY_HOPS;
+  if (value && /^[1-9]\d*$/.test(value)) return Number(value);
+  if (value && !invalidHopsWarned) {
+    invalidHopsWarned = true;
+    logger.warn('proxy', 'TRUSTED_PROXY_HOPS is not a positive integer; using 1', { value });
+  }
+  return 1;
+}
+
+/** Logs a request whose `x-forwarded-for` gave no usable hop, at most once a minute per process. */
+function warnNoUsableHop(forwardedFor: string): void {
+  const now = Date.now();
+  if (now - lastNoHopWarningAt < NO_HOP_WARNING_INTERVAL_MS) return;
+  lastNoHopWarningAt = now;
+  logger.warn('proxy', 'No usable x-forwarded-for hop; backend will rate-limit on its peer', {
+    hops: forwardedFor.split(',').length,
+    trustedProxyHops: trustedProxyHops(),
+  });
+}
+
+/**
+ * One spelling per address, so one client gets one rate-limit key: IPv6 lower-cased and
+ * compressed, IPv4-mapped IPv6 unmapped to IPv4, and zone ids rejected.
+ */
+function canonicalIp(value: string): string | null {
+  const version = isIP(value);
+  if (version === 4) return value;
+  if (version !== 6 || value.includes('%')) return null;
+  const ipv6 = new URL(`http://[${value}]`).hostname.slice(1, -1);
+  if (!/^:{2}f{4}(?::[\da-f]{1,4}){2}$/.test(ipv6)) return ipv6;
+  const [high = 0, low = 0] = ipv6
+    .slice('::ffff:'.length)
+    .split(':')
+    .map(group => Number.parseInt(group, 16));
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+}
+
+/**
+ * The `x-forwarded-for` hop `TRUSTED_PROXY_HOPS` places from the end, since every hop left of the
+ * platform's is client-written. Amplify's hop count is unmeasured; set the variable after backlog O5.
+ */
+function clientIp(req: NextRequest): string | null {
+  const hops = req.headers.get('x-forwarded-for')?.split(',') ?? [];
+  const hop = hops.at(-trustedProxyHops())?.trim();
+  return hop ? canonicalIp(hop) : null;
+}
+
+/**
+ * Strips hop-by-hop and platform-specific headers, re-injects the real IP from
+ * {@link clientIp}, and adds the internal API secret before forwarding to the backend.
  */
 function forwardHeaders(req: NextRequest): Headers {
   const headers = new Headers();
@@ -85,6 +138,7 @@ function forwardHeaders(req: NextRequest): Headers {
         'x-forwarded-for',
         'x-forwarded-proto',
         'x-forwarded-host',
+        'x-vercel-forwarded-for',
         'x-vercel-ip-city',
         'x-vercel-ip-country',
         'x-vercel-ip-region',
@@ -95,12 +149,12 @@ function forwardHeaders(req: NextRequest): Headers {
     headers.set(key, value);
   }
   if (!headers.has('accept')) headers.set('accept', 'application/json, */*;q=0.1');
-  const realIpRaw =
-    req.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() ??
-    req.headers.get('x-forwarded-for')?.split(',').pop()?.trim() ??
-    '';
-  if (realIpRaw && /^[\d.:A-Fa-f]+$/.test(realIpRaw)) {
-    headers.set('X-Real-IP', realIpRaw);
+  const realIp = clientIp(req);
+  const forwardedFor = req.headers.get('x-forwarded-for');
+  if (realIp) {
+    headers.set('X-Real-IP', realIp);
+  } else if (forwardedFor !== null) {
+    warnNoUsableHop(forwardedFor);
   }
   headers.set('X-Internal-Secret', process.env.INTERNAL_API_SECRET ?? '');
   return headers;
