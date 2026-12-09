@@ -1,24 +1,41 @@
-# Weekly version-update PRs. Security-alert PRs are separate and are not limited by this schedule.
-# Minor and patch bumps are grouped so a quiet week is one PR per group, not one per package.
+# One PR per group, so a month is at most two npm PRs plus one for Actions.
+# Security fixes arrive as one combined PR whenever an alert opens.
+# The ignored majors need eslint-plugin-react and typescript-eslint to support them first.
 version: 2
 updates:
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    open-pull-requests-limit: 3
     groups:
-      production:
-        dependency-type: production
+      npm-security:
+        applies-to: security-updates
+        patterns: ['*']
+      npm-minor-patch:
+        applies-to: version-updates
+        patterns: ['*']
         update-types: [minor, patch]
-      development:
-        dependency-type: development
-        update-types: [minor, patch]
+      npm-major:
+        applies-to: version-updates
+        patterns: ['*']
+        update-types: [major]
+    ignore:
+      - dependency-name: eslint
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@eslint/js'
+        update-types: ['version-update:semver-major']
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
+      actions-security:
+        applies-to: security-updates
+        patterns: ['*']
       actions:
+        applies-to: version-updates
         patterns: ['*']
